@@ -33,6 +33,8 @@ LOGGER = logging.getLogger("ModeExplorer")
 KEY = "mode_explorer_krea2"
 STAGE = "spectrum_krea2_stage"
 SOL_KEY = "sol_krea2_sparse_attention_v1"
+NAG_KEY = "krea2_nag_v1"
+NAG_COMPOSITION_API = 1
 RUN = f"{KEY}.run"
 FRAME = f"{KEY}.frame"
 BLOCK = 1  # second single-stream block, zero-indexed
@@ -181,6 +183,7 @@ class Run:
     response: object = None
     guidance: object = None
     trajectory: object = None
+    nag: object = None
 
 
 @dataclass
@@ -387,7 +390,8 @@ def isolated_reference(run, *, sol_evaluations=None):
                            kernel=state.kernel, kernel_failure=state.kernel_failure,
                            kernel_device=state.kernel_device, sparse_verified=set(state.sparse_verified))
             token_sol = sol._ACTIVE.set(aux)
-        yield
+        with run.nag.auxiliary_scope() if run.nag is not None else nullcontext():
+            yield
     finally:
         if token_sol is not None:
             sol._ACTIVE.reset(token_sol)
@@ -417,6 +421,46 @@ def spectrum_can_prepare(run, options):
     return mode is not None and mode.prepare_native is prepare_native_options and matches(policy, options)
 
 
+def supports_nag_composition(options, registered=None):
+    """Recognize the production feature hook and its exact sampler ownership."""
+    tr = options.get("transformer_options", {})
+    if tr.get("patches", {}).get("attn1_output_patch") != [attention_feature]:
+        return False
+    found = False
+    for tree in (wrappers(options), registered or {}):
+        sampler = tree.get("sampler_sample", {}).get(KEY, ())
+        diffusion = tree.get("diffusion_model", {}).get(KEY, ())
+        if not sampler and not diffusion:
+            continue
+        if (len(sampler) != 1 or type(sampler[0]) is not SamplerWrapper
+                or len(diffusion) != 1 or diffusion[0] is not diffusion_wrapper
+                or type(sampler[0].settings) is not Settings
+                or sampler[0].response is not None or sampler[0].guidance is not None
+                or sampler[0].settings.trajectory_label or sampler[0].settings.ablation_route):
+            return False
+        found = True
+    return found
+
+
+def verified_nag(options):
+    """Verify Scale-Locked's invocation-local input patch before allowing its layout."""
+    tr = options.get("transformer_options", {})
+    owner = tr.get(NAG_KEY)
+    if owner is None:
+        return None
+    module = sys.modules.get(type(owner).__module__)
+    if (module is None or not module.__name__.endswith("krea2_nag")
+            or getattr(module, "MODE_EXPLORER_NAG_API", None) != NAG_COMPOSITION_API
+            or type(owner) is not getattr(module, "Krea2NAG", None)
+            or not callable(getattr(owner, "image_slice", None))
+            or not callable(getattr(owner, "auxiliary_scope", None))
+            or type(getattr(owner, "post_input", None)) is not getattr(module, "_PostInput", None)
+            or owner.post_input.owner is not owner
+            or tr.get("patches", {}).get("post_input") != [owner.post_input]):
+        raise RuntimeError("ModeExplorer could not verify the Scale-Locked NAG composition contract.")
+    return owner
+
+
 def verify_patch_graph(options, settings, registered=None):
     spectrum = None
     sol = verified_sol(options, registered)
@@ -440,20 +484,30 @@ def verify_patch_graph(options, settings, registered=None):
     tr = options.get("transformer_options", {})
     if options.get("model_function_wrapper") or options.get("sampler_calc_cond_batch_function"):
         raise RuntimeError("ModeExplorer needs the native model and conditioning dispatch.")
-    if tr.get("patches_replace") or tr.get("patches", {}).get("post_input"):
+    nag = verified_nag(options)
+    if nag is not None and not supports_nag_composition(options, registered):
+        raise RuntimeError("ModeExplorer NAG composition requires the production feature sampler; research capture and projection guidance are not qualified.")
+    if tr.get("patches_replace") or (tr.get("patches", {}).get("post_input") and nag is None):
         raise RuntimeError("ModeExplorer needs the native Krea 2 image-token layout.")
     if settings.initialization and not settings.sham and any(
         options.get(key) for key in ("sampler_cfg_function", "sampler_pre_cfg_function", "sampler_post_cfg_function")
     ):
         raise RuntimeError("ModeExplorer initialization requires native CFG callbacks.")
     if tr.get("patches") and any(
-        fn is not attention_feature for functions in tr["patches"].values() for fn in functions
+        fn is not attention_feature and (nag is None or fn is not nag.post_input)
+        for functions in tr["patches"].values() for fn in functions
     ):
         raise RuntimeError("ModeExplorer needs the native attention path. Use a separate MODEL branch for other transformer patches.")
     return spectrum, sol
 
 
 def token_slice(options: dict, total: int, count: int) -> tuple[int, int]:
+    owner = options.get(NAG_KEY)
+    if owner is not None:
+        # The verified native hook runs after NAG has combined the image attention.
+        # The appended negative text must never participate in feature pooling.
+        owner = verified_nag({"transformer_options": options})
+        return owner.image_slice(options, total, count)
     start, end = options["img_slice"]
     reference_count = sum(options.get("reference_image_num_tokens", ()))
     if not 0 <= start < end == total or start + count + reference_count != end:
@@ -1141,7 +1195,8 @@ class SamplerWrapper:
         if not math.isfinite(scale) or scale <= 0:
             raise RuntimeError("ModeExplorer requires a finite positive flow noise scale.")
         run = Run(settings, int(seed or 0), start, scale, batch, tuple(noise.shape), feature_active,
-                  spectrum=spectrum, sol=sol, reasons=reasons, stage=model_options.get(STAGE, "standalone"))
+                  spectrum=spectrum, sol=sol, reasons=reasons, stage=model_options.get(STAGE, "standalone"),
+                  nag=verified_nag(model_options))
         sample_callback = callback
         if settings.trajectory_label:
             from .trajectory import Trajectory
