@@ -30,6 +30,52 @@ def logs(caplog, marker):
             for r in caplog.records if marker in r.message]
 
 
+def _check_scale_locked_nag(caplog, guided, *, expect_initialization=False):
+    """Run the actual Scale-Locked node, not an installed-hook-only surrogate."""
+    import asyncio
+    import nodes
+    from test_comfy_integration import conditions
+
+    root = os.environ.get("MODEEXPLORER_SCALE_LOCKED")
+    if not root:
+        return
+    assert asyncio.run(nodes.load_custom_node(root))
+    node = nodes.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    p, n = conditions(split_cfg=True)
+    latent = {"samples": torch.zeros(1, 16, 1, 24, 28)}
+    with torch.inference_mode():
+        _, planner, _ = node.sample(
+            spectrum(guided), p, n, latent, 902, .01, 0., 0.,
+            steps=12, sampler_name="er_sde", regeneration_mode="planner_final_upscale_only",
+            latent_upscale_method="interpolate", handoff_diagnostics="off",
+            nag_enabled=True, nag_stage_scope="planner_only",
+            sa_planner_spectrum_forecasts=True,
+        )
+    assert torch.isfinite(planner["samples"]).all()
+    report, = logs(caplog, "Spectrum Krea 2 summary: ")
+    trace, = logs(caplog, "MODEEXPLORER_TRACE ")
+    assert report["fallback"] is None and report["forecast"] > 0, report
+    assert report["nag"]["qualified"] and report["nag"]["nag_forecast"] == report["forecast"], report
+    assert report["nag"]["nag_actual"] == report["nag"]["nag_actual_expected"] == report["actual"], report
+    assert trace["completed"] and trace["feature_reference_dit_calls"] == 2, trace
+    assert trace["feature_attempts"] == 2, trace
+    if expect_initialization:
+        assert trace["initialization_dit_calls"] >= 4, trace
+    assert CURRENT.get() is None
+
+
+@pytest.mark.skipif(not os.environ.get("MODEEXPLORER_SCALE_LOCKED"), reason="Scale-Locked is optional")
+@pytest.mark.parametrize("use_sol", [False, True])
+def test_nag_modeexplorer_spectrum_native_stack(caplog, model, use_sol):
+    guided, = ModeExplorer().apply(model, adaptive=False, diagnostics=True, initialization=True)
+    if use_sol:
+        sol = pytest.importorskip("sol_h3.krea2")
+        guided = sol.install(guided, sol.Settings(), verbose=True)
+    _check_scale_locked_nag(caplog, guided, expect_initialization=True)
+
+
 @pytest.mark.parametrize("feature,initialization", [
     ("feature_cosine", False), ("native", True), ("feature_volume", True),
 ])
@@ -331,6 +377,8 @@ def test_kj_loader_sage_override_preserves_guidance_and_spectrum(caplog, model, 
     with pytest.raises(RuntimeError, match="unrecognized optimized_attention_override"):
         ModeExplorer().apply(foreign)
 
+    _check_scale_locked_nag(caplog, guided)
+
 
 @pytest.mark.parametrize("backend", ["pytorch attention", "comfy kitchen attention"])
 def test_core_attention_selector_preserves_guidance_and_spectrum(caplog, model, monkeypatch, backend):
@@ -351,6 +399,12 @@ def test_core_attention_selector_preserves_guidance_and_spectrum(caplog, model, 
                         attention.attention_comfy_kitchen_int8)
     monkeypatch.setattr(attention.comfy_kitchen, "prequantize_int8_attention", prequantize)
     monkeypatch.setattr(attention.comfy_kitchen, "int8_attention_from_prequantized", from_prequantized)
+
+    def raw_int8(q, k, v, *, scale, attn_mask):
+        calls.append(True)
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=scale)
+
+    monkeypatch.setattr(attention.comfy_kitchen, "int8_attention", raw_int8)
 
     patched, = ModelAttentionBackend.execute(model, backend).result
     override = patched.model_options["transformer_options"]["optimized_attention_override"]
@@ -373,6 +427,11 @@ def test_core_attention_selector_preserves_guidance_and_spectrum(caplog, model, 
     assert torch.equal(native, draw(probe, sigmas=SIGMAS))
     arm = logs(caplog, "MODEEXPLORER_TRACE ")[-1]["response"]["points"][0]["feature"][0]
     assert arm["status"] == "completed" and arm["realized_edit_l2"] > 0
+
+    calls.clear()
+    _check_scale_locked_nag(caplog, guided)
+    if os.environ.get("MODEEXPLORER_SCALE_LOCKED"):
+        assert bool(calls) == (backend == "comfy kitchen attention")
 
 
 def test_mechanistic_preserves_passive_forecasts_and_forces_active_native(caplog, model):

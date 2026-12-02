@@ -280,18 +280,20 @@ def verified_spectrum(tree):
 
 
 def is_kj_loader_sage(override):
-    """Recognize the actual KJ diffusion loader's Sage output dispatcher."""
+    """Recognize KJ diffusion loader and Sage patch node dispatchers."""
     if not isinstance(override, FunctionType):
         return False
     module = sys.modules.get(override.__module__)
     if (module is None or not module.__name__.endswith(".nodes.model_optimization_nodes")
             or override.__globals__ is not vars(module)):
         return False
-    loader = getattr(module, "DiffusionModelLoaderKJ", None)
-    load = getattr(loader, "patch_and_load", None)
+    loads = (getattr(getattr(module, "DiffusionModelLoaderKJ", None), "patch_and_load", None),
+             getattr(getattr(module, "PathchSageAttentionKJ", None), "patch", None))
     factory = getattr(module, "get_sage_func", None)
-    if (not isinstance(load, FunctionType) or not isinstance(factory, FunctionType)
-            or not any(code is override.__code__ for code in load.__code__.co_consts)
+    if (not isinstance(factory, FunctionType)
+            or not any(isinstance(load, FunctionType)
+                       and any(code is override.__code__ for code in load.__code__.co_consts)
+                       for load in loads)
             or override.__name__ != "attention_override_sage"
             or override.__code__.co_freevars != ("new_attention",)):
         return False
@@ -390,7 +392,8 @@ def isolated_reference(run, *, sol_evaluations=None):
                            kernel=state.kernel, kernel_failure=state.kernel_failure,
                            kernel_device=state.kernel_device, sparse_verified=set(state.sparse_verified))
             token_sol = sol._ACTIVE.set(aux)
-        with run.nag.auxiliary_scope() if run.nag is not None else nullcontext():
+        nag = getattr(run, "nag", None)
+        with nag.auxiliary_scope() if nag is not None else nullcontext():
             yield
     finally:
         if token_sol is not None:

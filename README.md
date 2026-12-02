@@ -15,6 +15,8 @@ Requires Python 3.10+ and a ComfyUI installation with native Krea 2 support. No 
 
 The core Model Attention Backend can select PyTorch or Comfy Kitchen upstream. A KJ Diffusion Model Loader can also supply its Sage override. ModeExplorer retains the attention backend set by the last selector on the model path.
 
+The production ModeExplorer feature sampler can also run with Scale-Locked Krea 2 NAG ([Scale-Locked PR #24](https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/pull/24), [Spectrum PR #7](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/pull/7) for forecasting). NAG first combines the positive and negative image attention; ModeExplorer edits only the generated-image tokens, with NAG also applied to its isolated reference/initialization evaluations. Use the same model wiring above. Research response capture, mechanistic/trajectory exports and projection guidance are not qualified with NAG. CUDA backend behavior and real-checkpoint image quality require separate validation.
+
 ## Mode dropdown
 
 | Mode | Zero-based native single-stream block | Applied feature proposals |
