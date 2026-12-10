@@ -13,7 +13,9 @@ Requires Python 3.10+ and a ComfyUI installation with native Krea 2 support. No 
 3. Connect **MODEL → ModeExplorer → optional Sol-Krea2 → optional Spectrum → sampler**. Place a native/guided switch upstream of Spectrum so each arm shares the same settings. For an opt-in response measurement, place ModeExplorer Response before Sol and Spectrum.
 4. Load an [example workflow](examples/README.md). Match the prompt, model, seed, conditioning and sigma schedule during comparisons.
 
-The core Model Attention Backend can select PyTorch or Comfy Kitchen upstream. A KJ Diffusion Model Loader can also supply its Sage override. ModeExplorer retains the attention backend set by the last selector on the model path.
+The core Model Attention Backend can select PyTorch or Comfy Kitchen upstream. A KJ Diffusion Model Loader can also supply its Sage override. ModeExplorer retains the attention backend set by the last selector on the model path. The core Model Sparse Attention and standalone Spark-Attn nodes are supported in spark-attn mode on native Krea 2. Select the dense fallback first, then apply one Spark patch; do not stack it with Sol-Krea2 or another sparse override. The native Krea 2 full-QKV route does not use Spark's stateful chunked producer. Sparse eligibility and fallback remain owned by Spark.
+
+The production ModeExplorer feature sampler and ReDiverse-FT can run with Scale-Locked Krea 2 NAG ([Scale-Locked PR #24](https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/pull/24), [Spectrum PR #7](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/pull/7) for forecasting). NAG combines the two attention contexts before ModeExplorer's image-only feature edit. Auxiliary references retain NAG with isolated counters. ReDiverse-FT retains its scheduled native linear hooks on both contexts. A downstream core Model Attention Backend selector overrides the KJ loader's Sage setting, including Auto; Comfy Kitchen INT8 is then used for both NAG contexts. Research response capture, mechanistic/trajectory exports, ReDiverse-TF and projection guidance are not qualified with NAG. CUDA backend behavior and real-checkpoint image quality require separate validation.
 
 ## Mode dropdown
 
@@ -78,6 +80,12 @@ Use a full-noise empty unmasked latent for feature guidance. Tagged Scale-Locked
 | **Initialization trials** | One to three total proposals after three baseline/reference guider calls. The first uses the original radius. Later proposals back off after rejection. |
 
 See [Research](docs/research.md) for equations and limitations and [Validation](docs/validation.md) for matched comparisons and cost measurements. See [Causal investigation](docs/mechanism.md) for the norm-matched direction experiment and its limitations.
+
+## ReDiverse
+
+**ModeExplorer ReDiverse (Krea 2)** applies the released [ReDiverse](https://arxiv.org/abs/2611.18550) first-step adapter for Krea 2 Turbo only on the opening model evaluation, through scoped forward hooks: no weight merging, upstream weight LoRAs stay active, and later steps run the unmodified model. It can also add per-prompt Krea 2 Raw principal directions at block 26's residual stream (ReDiverse-TF) from the **Calibrate** node. It acts at different coordinates than the attention-feature modes above and composes with them on one MODEL path. Advanced, experimental controls extend the adapter to a window of up to 16 evaluation sigmas with delayed activation and per-slot strength profiles; the default is the one-evaluation reference recipe. With the Spectrum overlay the adapted evaluation stays actual and forecasting restarts after it; tagged high-resolution and partial-denoise passes bypass it.
+
+The adapter is a separately licensed download (Krea 2 Community License); place `krea-2-rediverse-comfy.safetensors` in `models/loras`. Upstream-reported diversity gains have not been reproduced here, and production quality on real checkpoints is not yet qualified. See the [ReDiverse guide](docs/rediverse.md) for the scheduling contract, calibration cost, the directional-collapse probe, evaluation panels and recommendations, and the [example workflows](examples/README.md).
 
 ## Response experiments
 

@@ -380,9 +380,11 @@ def test_audit_examples_against_installed_node_schemas(model, monkeypatch):
     from importlib.util import find_spec
 
     installed = {
-        "diffusion_models": ["krea2_turbo_fp8_scaled.safetensors", "krea2_int8_convrot.safetensors"],
+        "diffusion_models": ["krea2_turbo_fp8_scaled.safetensors", "krea2_int8_convrot.safetensors",
+                             "krea2_raw_bf16.safetensors"],
         "text_encoders": ["qwen3vl_4b_fp8_scaled.safetensors"],
         "vae": ["qwen_image_vae.safetensors"],
+        "loras": ["krea-2-rediverse-comfy.safetensors"],
     }
     monkeypatch.setattr(folder_paths, "get_filename_list", lambda key: installed.get(key, []))
     root = Path(__file__).resolve().parents[1]
@@ -398,7 +400,7 @@ def test_audit_examples_against_installed_node_schemas(model, monkeypatch):
         if path.name in ("spectrum_ab.json", "response_spectrum.json") and not spectrum_available:
             continue
         if (path.name.startswith(("projection_", "structural_discovery_")) or path.name in ("scale_locked_spectrum.json", "response_scale_locked.json",
-                                                                  "conditioning_contrast.json")) and not (
+                                                                  "conditioning_contrast.json", "rediverse_scale_locked.json")) and not (
             scale_locked and spectrum_available
         ):
             continue
@@ -835,3 +837,46 @@ def test_projection_guidance_native_kitchen_int8_projection(model, caplog, monke
     assert not torch.equal(baseline, edited)
     point, = traces(caplog)[-1]["projection_guidance"]["points"]
     assert point["status"] == "applied" and point["rows"][0]["realized_rms"] == pytest.approx(.01, rel=1e-5)
+
+
+def test_spark_attn_native_cpu_composition(model, monkeypatch, caplog):
+    """Run the pinned standalone provider's actual full-QKV closure and callbacks.
+
+    Only the H3-specific imports and the GPU kernel are not needed on this CPU
+    native Krea 2 model. Extract the generic definitions from the pinned source
+    so an older ComfyUI CI pin need not import the provider's newer H3 APIs.
+    """
+    import ast
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from mode_explorer.runtime import verify_patch_graph, Settings
+    source = Path(__file__).resolve().parents[1] / ".spark-attn" / "nodes.py"
+    if not source.is_file():
+        pytest.skip("pinned Spark-Attn source not installed")
+    provider = ModuleType("test_real_spark.nodes")
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    provider.__dict__.update(comfy=comfy, torch=torch, logging=logging,
+                             MiniMaxH3Model=(), HEAD_DIM=128, BLOCK_SIZE=64,
+                             SparkAttnPatch=object, SparkAttnExtension=object,
+                             ck=SimpleNamespace(sol_attn_is_available=lambda device: False))
+    names = {"SparseAttnPatch", "make_attention_override", "install_override",
+             "make_chunked_override", "apply_block_sparse_attention", "_ineligible"}
+    tree = ast.parse(source.read_text())
+    body = [node for node in tree.body if getattr(node, "name", None) in names]
+    assert {node.name for node in body} == names
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"), vars(provider))
+    spark = provider.apply_block_sparse_attention(
+        model, tau=1.3, topk_ratio=0.2, vsa=False, spark_attn=True,
+        start_percent=0.0, end_percent=1.0, min_tokens=0, dense_blocks=set(),
+        sink_conditioning="off", extra_tokens=0, verbose=False)
+    assert verify_patch_graph(spark.model_options, Settings(feature="native"), spark.wrappers, spark) == (None, None)
+    baseline, = ModeExplorer().apply(model, adaptive=False, diagnostics=True)
+    composed, = ModeExplorer().apply(spark, adaptive=False, diagnostics=True)
+    caplog.set_level(logging.INFO, logger="ModeExplorer")
+    expected = draw(baseline)
+    actual = draw(composed)
+    assert torch.equal(actual, expected)
+    assert traces(caplog)[-1]["feature_reference_dit_calls"] > 0
+    assert torch.equal(draw(composed), actual)
+    override = spark.model_options["transformer_options"]["optimized_attention_override"]
+    assert composed.model_options["transformer_options"]["optimized_attention_override"] is override

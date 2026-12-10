@@ -400,7 +400,7 @@ def _spectrum_regime_available(spectrum, sampler, options):
     owner, _, _, matches = spectrum
     prefix = type(owner).__module__.rsplit(".", 1)[0]
     patches = modules.get(prefix + ".qualified_patches")
-    if not callable(matches) or getattr(patches, "CONTRACT_REVISION", None) != "qualified-krea2-v4":
+    if not callable(matches) or getattr(patches, "CONTRACT_REVISION", None) not in ("qualified-krea2-v4", "qualified-krea2-v5"):
         return False
     from .runtime import guidance_pending
 
@@ -459,7 +459,7 @@ def sample_guidance(config, settings, executor, model_wrap, sigmas, extra_args, 
         spectrum = sol = None
         if state.reason is None:
             try:
-                spectrum, sol = verify_patch_graph(options, settings)
+                spectrum, sol = verify_patch_graph(options, settings, model_patcher=getattr(model_wrap, "model_patcher", None))
             except RuntimeError as exc:
                 state.reason = str(exc)
         force_native = nullcontext()

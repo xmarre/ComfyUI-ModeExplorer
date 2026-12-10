@@ -16,6 +16,11 @@ jobs:
           repository: Comfy-Org/ComfyUI
           ref: c8abeb00ad2736b649ca2fceb8395e25072c7ea3
           path: .comfyui
+      - uses: actions/checkout@v6
+        with:
+          repository: LacklusterOpsec/ComfyUI-Spark-Attn
+          ref: 44749d56516beec861f6b8d48310721d5b182547
+          path: .spark-attn
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -39,7 +44,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: xmarre/ComfyUI-Spectrum-Krea2
-          ref: d2a16c717dae594f9ba79ed78a629308b5357e4f
+          ref: 8e86b80a4d8e5dff8e43e78111e352eb8372554e
           path: .spectrum
       - uses: actions/checkout@v6
         with:
@@ -49,7 +54,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: xmarre/ComfyUI-ScaleLockedResidualDiffusion
-          ref: 129484bd676be55e3af0f2ea7fa6ae60e4a4ec5b
+          ref: 234fccb78ce9fe9e46572dea373bef1e2e4f5622
           path: .scale-locked
       - uses: actions/checkout@v6
         with:
