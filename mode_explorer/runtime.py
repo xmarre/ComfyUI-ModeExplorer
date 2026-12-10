@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .rediverse_runtime import CAPTURE_KEY as REDIVERSE_CAPTURE
+from .spark_attention import spark_options_owner, spark_callbacks_match
 from .objectives import (
     cell_areas,
     cell_size,
@@ -33,6 +35,8 @@ LOGGER = logging.getLogger("ModeExplorer")
 KEY = "mode_explorer_krea2"
 STAGE = "spectrum_krea2_stage"
 SOL_KEY = "sol_krea2_sparse_attention_v1"
+NAG_KEY = "krea2_nag_v1"
+NAG_COMPOSITION_API = 1
 RUN = f"{KEY}.run"
 FRAME = f"{KEY}.frame"
 BLOCK = 1  # second single-stream block, zero-indexed
@@ -181,6 +185,8 @@ class Run:
     response: object = None
     guidance: object = None
     trajectory: object = None
+    rediverse: object = None
+    nag: object = None
 
 
 @dataclass
@@ -277,18 +283,20 @@ def verified_spectrum(tree):
 
 
 def is_kj_loader_sage(override):
-    """Recognize the actual KJ diffusion loader's Sage output dispatcher."""
+    """Recognize KJ diffusion loader and Sage patch node dispatchers."""
     if not isinstance(override, FunctionType):
         return False
     module = sys.modules.get(override.__module__)
     if (module is None or not module.__name__.endswith(".nodes.model_optimization_nodes")
             or override.__globals__ is not vars(module)):
         return False
-    loader = getattr(module, "DiffusionModelLoaderKJ", None)
-    load = getattr(loader, "patch_and_load", None)
+    loads = (getattr(getattr(module, "DiffusionModelLoaderKJ", None), "patch_and_load", None),
+             getattr(getattr(module, "PathchSageAttentionKJ", None), "patch", None))
     factory = getattr(module, "get_sage_func", None)
-    if (not isinstance(load, FunctionType) or not isinstance(factory, FunctionType)
-            or not any(code is override.__code__ for code in load.__code__.co_consts)
+    if (not isinstance(factory, FunctionType)
+            or not any(isinstance(load, FunctionType)
+                       and any(code is override.__code__ for code in load.__code__.co_consts)
+                       for load in loads)
             or override.__name__ != "attention_override_sage"
             or override.__code__.co_freevars != ("new_attention",)):
         return False
@@ -324,6 +332,17 @@ def is_core_attention_backend(override):
     return getattr(override, "container_function", None) is getattr(backend, "container_function", None)
 
 
+def _dense_override(override):
+    return is_core_attention_backend(override) or is_kj_loader_sage(override)
+
+
+def normalize_spark_dispatch(model):
+    """Keep the verified Spark dispatcher installed across companion setup."""
+    from .spark_attention import rebind_after_dense_selector
+
+    return rebind_after_dense_selector(model, _dense_override)
+
+
 def verified_sol(options, registered):
     trans = options.get("transformer_options", {})
     override = trans.get("optimized_attention_override")
@@ -332,10 +351,10 @@ def verified_sol(options, registered):
     outer = tree.get("outer_sample", {}).get(SOL_KEY, ())
     diffusion = tree.get("diffusion_model", {}).get(SOL_KEY, ())
     if marker is None and not outer and not diffusion:
-        if override is not None and not (is_core_attention_backend(override) or is_kj_loader_sage(override)):
+        if override is not None and not (_dense_override(override) or spark_options_owner(trans, _dense_override) is not None):
             raise RuntimeError(
                 "ModeExplorer found an unrecognized optimized_attention_override. "
-                "Use the core PyTorch or Kitchen backend, a supported KJ diffusion loader, or verified Sol-Krea2."
+                "Use core PyTorch/Kitchen, a supported KJ loader, verified Sol-Krea2, or Spark-Attn with a supported dense fallback."
             )
         return None
     module = sys.modules.get("sol_h3.krea2")
@@ -378,6 +397,10 @@ def isolated_reference(run, *, sol_evaluations=None):
     token_session = current.set(None) if current is not None else None
     token_capture = capture.set(None) if capture is not None else None
     token_sol = None
+    from .rediverse_runtime import AUXILIARY, LIVE
+
+    token_live = LIVE.set(None)
+    token_auxiliary = AUXILIARY.set(True)
     try:
         if sol is not None:
             # Use the same dense-warmup position and isolated mutable counters.
@@ -387,8 +410,12 @@ def isolated_reference(run, *, sol_evaluations=None):
                            kernel=state.kernel, kernel_failure=state.kernel_failure,
                            kernel_device=state.kernel_device, sparse_verified=set(state.sparse_verified))
             token_sol = sol._ACTIVE.set(aux)
-        yield
+        nag = getattr(run, "nag", None)
+        with nag.auxiliary_scope() if nag is not None else nullcontext():
+            yield
     finally:
+        AUXILIARY.reset(token_auxiliary)
+        LIVE.reset(token_live)
         if token_sol is not None:
             sol._ACTIVE.reset(token_sol)
         if capture is not None:
@@ -417,7 +444,59 @@ def spectrum_can_prepare(run, options):
     return mode is not None and mode.prepare_native is prepare_native_options and matches(policy, options)
 
 
-def verify_patch_graph(options, settings, registered=None):
+def supports_nag_composition(options, registered=None):
+    """Recognize the production feature hook and its exact sampler ownership."""
+    tr = options.get("transformer_options", {})
+    if tr.get("patches", {}).get("attn1_output_patch") != [attention_feature]:
+        return False
+    from .rediverse_runtime import ReDiverseConfig
+
+    found = False
+    for tree in (wrappers(options), registered or {}):
+        sampler = tree.get("sampler_sample", {}).get(KEY, ())
+        diffusion = tree.get("diffusion_model", {}).get(KEY, ())
+        if not sampler and not diffusion:
+            continue
+        if (len(sampler) != 1 or type(sampler[0]) is not SamplerWrapper
+                or len(diffusion) != 1 or diffusion[0] is not diffusion_wrapper
+                or type(sampler[0].settings) is not Settings
+                or sampler[0].response is not None or sampler[0].guidance is not None
+                or sampler[0].settings.trajectory_label or sampler[0].settings.ablation_route):
+            return False
+        config = sampler[0].rediverse
+        # FT uses native linear modules on both NAG text contexts and the shared image stream.
+        # TF directions and research capture have a separate, unqualified layout contract.
+        if config is not None and (type(config) is not ReDiverseConfig or config.steers):
+            return False
+        if tree.get("diffusion_model", {}).get(REDIVERSE_CAPTURE):
+            return False
+        found = True
+    return found
+
+
+def verified_nag(options):
+    """Verify Scale-Locked's invocation-local input patch before allowing its layout."""
+    tr = options.get("transformer_options", {})
+    owner = tr.get(NAG_KEY)
+    if owner is None:
+        return None
+    module = sys.modules.get(type(owner).__module__)
+    if (module is None or not module.__name__.endswith("krea2_nag")
+            or getattr(module, "MODE_EXPLORER_NAG_API", None) != NAG_COMPOSITION_API
+            or type(owner) is not getattr(module, "Krea2NAG", None)
+            or not callable(getattr(owner, "image_slice", None))
+            or not callable(getattr(owner, "auxiliary_scope", None))
+            or type(getattr(owner, "post_input", None)) is not getattr(module, "_PostInput", None)
+            or owner.post_input.owner is not owner
+            or tr.get("patches", {}).get("post_input") != [owner.post_input]):
+        raise RuntimeError("ModeExplorer could not verify the Scale-Locked NAG composition contract.")
+    return owner
+
+
+def verify_patch_graph(options, settings, registered=None, model_patcher=None):
+    trans = options.get("transformer_options", {})
+    if model_patcher is not None and not spark_callbacks_match(model_patcher, trans, _dense_override):
+        raise RuntimeError("ModeExplorer cannot verify the block-sparse attention callback owner. Apply one Spark-Attn patch after the dense backend selector; other sparse modes are not qualified.")
     spectrum = None
     sol = verified_sol(options, registered)
     for tree in (wrappers(options), registered or {}):
@@ -435,25 +514,35 @@ def verify_patch_graph(options, settings, registered=None):
         for name in ("sampler_sample", "predict_noise", "calc_cond_batch", "apply_model", "diffusion_model"):
             for key, value in tree.get(name, {}).items():
                 if value and key != KEY and not (sol is not None and key == SOL_KEY and name == "diffusion_model") and not (key == "spectrum_krea2"
-                    and name in ("sampler_sample", "predict_noise", "diffusion_model")):
+                    and name in ("sampler_sample", "predict_noise", "diffusion_model")) and not (
+                        key == REDIVERSE_CAPTURE and name == "diffusion_model"):
                     raise RuntimeError(f"ModeExplorer needs the native {name} path except for verified Spectrum.")
     tr = options.get("transformer_options", {})
     if options.get("model_function_wrapper") or options.get("sampler_calc_cond_batch_function"):
         raise RuntimeError("ModeExplorer needs the native model and conditioning dispatch.")
-    if tr.get("patches_replace") or tr.get("patches", {}).get("post_input"):
+    nag = verified_nag(options)
+    if nag is not None and not supports_nag_composition(options, registered):
+        raise RuntimeError("ModeExplorer NAG composition requires production feature guidance or ReDiverse-FT; TF, research capture and projection guidance are not qualified.")
+    if tr.get("patches_replace") or (tr.get("patches", {}).get("post_input") and nag is None):
         raise RuntimeError("ModeExplorer needs the native Krea 2 image-token layout.")
     if settings.initialization and not settings.sham and any(
         options.get(key) for key in ("sampler_cfg_function", "sampler_pre_cfg_function", "sampler_post_cfg_function")
     ):
         raise RuntimeError("ModeExplorer initialization requires native CFG callbacks.")
     if tr.get("patches") and any(
-        fn is not attention_feature for functions in tr["patches"].values() for fn in functions
+        fn is not attention_feature and (nag is None or fn is not nag.post_input)
+        for functions in tr["patches"].values() for fn in functions
     ):
         raise RuntimeError("ModeExplorer needs the native attention path. Use a separate MODEL branch for other transformer patches.")
     return spectrum, sol
 
 
 def token_slice(options: dict, total: int, count: int) -> tuple[int, int]:
+    owner = options.get(NAG_KEY)
+    if owner is not None:
+        # Pool/edit only generated-image rows, never the appended negative text.
+        owner = verified_nag({"transformer_options": options})
+        return owner.image_slice(options, total, count)
     start, end = options["img_slice"]
     reference_count = sum(options.get("reference_image_num_tokens", ()))
     if not 0 <= start < end == total or start + count + reference_count != end:
@@ -773,6 +862,10 @@ def guidance_pending(model_options, sigma):
     run = model_options.get("transformer_options", {}).get(RUN)
     if type(run) is not Run or run.phase != "sample":
         return False
+    # Spectrum keeps every evaluation of a pending ReDiverse sigma actual and
+    # starts new forecast history at the adapted-to-native boundary.
+    if run.rediverse is not None and run.rediverse.pending(float(sigma)):
+        return True
     if run.guidance is not None:
         state = run.guidance
         return state.config.strength(state.ordinal, sigma) > 0
@@ -797,6 +890,15 @@ def diffusion_wrapper(executor, x, timesteps, context, attention_mask=None, ref_
                       transformer_options=None, **kwargs):
     options = transformer_options or {}
     run = options.get(RUN)
+    if run is not None and run.rediverse is not None and run.phase == "sample" and not run.rediverse.schedule.closed:
+        from .rediverse_runtime import evaluation_scope
+
+        with evaluation_scope(run, executor.class_obj, x, options):
+            return _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, options, run, **kwargs)
+    return _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, options, run, **kwargs)
+
+
+def _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, options, run, **kwargs):
     arguments = (x, timesteps, context, attention_mask, ref_latents, options)
     if run is None:
         return executor(*arguments, **kwargs)
@@ -1040,10 +1142,11 @@ def optimize_noise(model_wrap, sigmas, options, noise, latent_image, run, evalua
 
 
 class SamplerWrapper:
-    def __init__(self, settings, response=None, guidance=None):
+    def __init__(self, settings, response=None, guidance=None, rediverse=None):
         self.settings = settings
         self.response = response
         self.guidance = guidance
+        self.rediverse = rediverse
 
     def __call__(self, executor, model_wrap, sigmas, extra_args, callback, noise,
                  latent_image=None, denoise_mask=None, disable_pbar=False):
@@ -1063,7 +1166,7 @@ class SamplerWrapper:
             if settings.ablation_route:
                 raise RuntimeError("Temporal ablation must use the planner-only output.")
             return sample()
-        spectrum, sol = verify_patch_graph(model_options, settings)
+        spectrum, sol = verify_patch_graph(model_options, settings, model_patcher=getattr(model_wrap, "model_patcher", None))
         if type(executor.class_obj) is not KSAMPLER:
             raise RuntimeError("ModeExplorer requires the native ComfyUI KSAMPLER container.")
         if model_options.get("multigpu_clones") or model_options.get("context_handler") is not None:
@@ -1081,6 +1184,30 @@ class SamplerWrapper:
         seed = extra_args.get("seed")
         start = float(sigmas[0])
         batch = noise.shape[0]
+        rediverse = None
+        if self.rediverse is not None:
+            rediverse_reasons = set()
+            if not math.isclose(start, 1.0, abs_tol=1e-5):
+                rediverse_reasons.add("partial_denoise")
+            if denoise_mask is not None:
+                rediverse_reasons.add("latent_mask")
+            if spatial_image(noise) is None:
+                rediverse_reasons.add("unsupported_latent_shape")
+            if rediverse_reasons:
+                LOGGER.info("ModeExplorer ReDiverse bypassed %s (seed=%s)", ", ".join(sorted(rediverse_reasons)), seed)
+            else:
+                from .rediverse_runtime import start_run
+
+                if self.rediverse.steers and (any(
+                        group and ("reference_latents" in group[0] or "control" in group[0])
+                        for group in model_wrap.conds.values() if group is not None)
+                        or len(model_wrap.conds.get("positive") or ()) != 1
+                        or CONDITION_FLAGS.intersection(model_wrap.conds["positive"][0])):
+                    # Never return a silently untreated arm: FT alone is a different experiment.
+                    raise RuntimeError("ReDiverse steering needs exactly one plain positive text conditioning without "
+                                       "reference images, control, areas, masks or hooks. Disconnect the directions to run FT alone.")
+                positive = model_wrap.conds.get("positive") or [{}]
+                rediverse = start_run(self.rediverse, seed, batch, positive[0].get("cross_attn"), sigmas)
         active = settings.strength > 0 and (settings.feature != "native" or settings.initialization)
         reasons = set()
         if active or self.response is not None:
@@ -1134,14 +1261,25 @@ class SamplerWrapper:
                                         or model_options.get(STAGE) != "planner"
                                         or len(settings.ablation_route) != len(sigmas) - 1):
             raise RuntimeError("Temporal ablation requires CFG 1, native ER-SDE ending at zero, verified guarded Spectrum and two eligible reference calls.")
-        if not (feature_active or initialize or settings.diagnostics or settings.trajectory_label or self.response is not None):
+        if not (feature_active or initialize or settings.diagnostics or settings.trajectory_label
+                or self.response is not None or rediverse is not None):
             return sample()
 
         scale = getattr(sampling, "noise_scale", 1.0)
         if not math.isfinite(scale) or scale <= 0:
             raise RuntimeError("ModeExplorer requires a finite positive flow noise scale.")
         run = Run(settings, int(seed or 0), start, scale, batch, tuple(noise.shape), feature_active,
-                  spectrum=spectrum, sol=sol, reasons=reasons, stage=model_options.get(STAGE, "standalone"))
+                  spectrum=spectrum, sol=sol, reasons=reasons, stage=model_options.get(STAGE, "standalone"),
+                  rediverse=rediverse, nag=verified_nag(model_options))
+        if rediverse is not None and spectrum is not None and spectrum[3] is None:
+            # Without the deferred-probe contract Spectrum cannot be told that the
+            # opening evaluations use another operator. Keep this pass all-actual.
+            from .response_runtime import spectrum_all_actual
+
+            forced = spectrum_all_actual(spectrum)
+            if forced is None:
+                raise RuntimeError("ModeExplorer ReDiverse needs Spectrum's ModeExplorer overlay or its all-native control.")
+            rediverse.reasons.add("spectrum_all_actual")
         sample_callback = callback
         if settings.trajectory_label:
             from .trajectory import Trajectory
@@ -1161,7 +1299,7 @@ class SamplerWrapper:
                 run.trajectory.step = int(step) + 1
                 if callback is not None:
                     return callback(step, denoised, noisy, total)
-        force_native = nullcontext()
+        force_native = forced if rediverse is not None and "spectrum_all_actual" in rediverse.reasons else nullcontext()
         response = self.response
         if response is not None:
             from .response_runtime import ResponseRun, spectrum_all_actual
@@ -1234,6 +1372,11 @@ class SamplerWrapper:
             return result
         finally:
             run.shadows.clear()
+            if rediverse is not None:
+                rediverse.release()
+                rediverse.finish(completed)
+                if rediverse.reasons - {"spectrum_all_actual"}:
+                    LOGGER.info("ModeExplorer ReDiverse: %s (seed=%s)", ", ".join(sorted(rediverse.reasons)), seed)
             trajectory = None
             if run.trajectory is not None:
                 try:
@@ -1242,7 +1385,8 @@ class SamplerWrapper:
                     trajectory = {"status": "failed", "reason": str(exc)}
                     if settings.ablation_route and completed:
                         run.trajectory.ablation.update(status="unqualified", reason="trajectory_write_failed")
-            if settings.diagnostics or run.response is not None or trajectory is not None:
+            if settings.diagnostics or run.response is not None or trajectory is not None or (
+                    rediverse is not None and rediverse.config.diagnostics):
                 payload = {
                     "seed": run.seed, "completed": completed, "batch": batch, "stage": run.stage,
                     "sham": settings.sham, "feature_direction": settings.feature_direction,
@@ -1258,6 +1402,8 @@ class SamplerWrapper:
                 }
                 if trajectory is not None:
                     payload["trajectory"] = trajectory
+                if rediverse is not None:
+                    payload["rediverse"] = rediverse.summary()
                 if settings.ablation_route:
                     payload["ablation"] = run.trajectory.ablation
                 if run.response is not None:
