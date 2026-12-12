@@ -3,7 +3,7 @@
 from .runtime import (
     BLOCK, FEATURES, FEATURE_APPLICATIONS, FEATURE_DIRECTIONS, FEATURE_GRIDS, FEATURE_UPDATES, KEY, OPERATIONS, REFERENCE_CONTINUATIONS,
     REFERENCE_SELECTIONS, REFERENCE_SOURCES, SamplerWrapper, Settings, attention_feature,
-    diffusion_wrapper, has_spectrum, verify_patch_graph,
+    diffusion_wrapper, has_spectrum, normalize_spark_dispatch, verify_patch_graph,
 )
 
 STRUCTURAL_MODES = {
@@ -14,6 +14,15 @@ STRUCTURAL_MODES = {
     "Middle Refinement": -1,
 }
 MODES = ("Original", *STRUCTURAL_MODES, "Custom")
+
+
+def check_rediverse_settings(initialization, full_spectrum, ablation):
+    if initialization:
+        raise ValueError("ReDiverse cannot be combined with ModeExplorer initialization; use a separate MODEL branch.")
+    if full_spectrum:
+        raise ValueError("ReDiverse requires guarded Spectrum. Disable Full Spectrum on the ModeExplorer node.")
+    if ablation:
+        raise ValueError("Temporal ablation routes do not support ReDiverse.")
 
 
 def _remove_modeexplorer_wrappers(clone):
@@ -109,6 +118,8 @@ class ModeExplorer:
         response = next((wrapper.response for wrapper in samplers
                          if type(wrapper) is SamplerWrapper and wrapper.response is not None), None)
         guidance = next((wrapper.guidance for wrapper in samplers if type(wrapper) is SamplerWrapper), None)
+        rediverse = next((wrapper.rediverse for wrapper in samplers
+                          if type(wrapper) is SamplerWrapper and wrapper.rediverse is not None), None)
         attached = bool(samplers or model.get_wrappers(wrapper_types[1], KEY))
         active = enabled and (diagnostics or advanced.get("trajectory_label") or advanced.get("trajectory_roi")
                               or ablation or (strength != 0 and (feature != "native" or initialization)))
@@ -118,6 +129,8 @@ class ModeExplorer:
             return (model,)
         if not active and not attached:
             return (model,)
+        if rediverse is not None and active:
+            check_rediverse_settings(initialization and strength != 0, full_spectrum, ablation)
         settings = Settings(feature="native")
         if active:
             if "feature_grid" in advanced and isinstance(advanced["feature_grid"], str):
@@ -130,15 +143,16 @@ class ModeExplorer:
         if active or response is not None:
             if has_spectrum(base_options, model.wrappers):
                 raise RuntimeError("Apply ModeExplorer before Spectrum: noise optimization must precede Spectrum's sampling session.")
-            _, sol = verify_patch_graph(base_options, settings, model.wrappers)
+            model = normalize_spark_dispatch(model)
+            _, sol = verify_patch_graph(model.model_options, settings, model.wrappers, model)
             if sol is not None:
                 raise RuntimeError("Apply ModeExplorer before the verified Sol-Krea2 patch.")
 
         clone = model.clone()
         if attached:
             _remove_modeexplorer_wrappers(clone)
-        if active or response is not None:
-            clone.add_wrapper_with_key(WrappersMP.SAMPLER_SAMPLE, KEY, SamplerWrapper(settings, response))
+        if active or response is not None or rediverse is not None:
+            clone.add_wrapper_with_key(WrappersMP.SAMPLER_SAMPLE, KEY, SamplerWrapper(settings, response, rediverse=rediverse))
             clone.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, KEY, diffusion_wrapper)
             clone.set_model_attn1_output_patch(attention_feature)
         return (clone,)
@@ -256,20 +270,22 @@ class ModeExplorerResponse:
                     ModeExplorer.verify_model(model, site_block)
                     if site_head >= blocks[site_block].attn.heads:
                         raise ValueError(f"Head {site_head} is outside native block {site_block}.")
-            verify_patch_graph(model.model_options, Settings(feature="native"), model.wrappers)
+            model = normalize_spark_dispatch(model)
+            verify_patch_graph(model.model_options, Settings(feature="native"), model.wrappers, model)
+        rediverse = samplers[0].rediverse if samplers else None
         if not samplers:
             clone, = ModeExplorer().apply(model, feature="native", diagnostics=True)
             settings = Settings(feature="native", diagnostics=False)
         else:
             settings = samplers[0].settings
-            if not enabled and settings.feature == "native" and not (
+            if not enabled and settings.feature == "native" and rediverse is None and not (
                     settings.diagnostics or settings.initialization or settings.trajectory_label):
                 clone = model.clone()
                 _remove_modeexplorer_wrappers(clone)
                 return (clone,)
             clone = model.clone()
         clone.remove_wrappers_with_key(WrappersMP.SAMPLER_SAMPLE, KEY)
-        clone.add_wrapper_with_key(WrappersMP.SAMPLER_SAMPLE, KEY, SamplerWrapper(settings, config))
+        clone.add_wrapper_with_key(WrappersMP.SAMPLER_SAMPLE, KEY, SamplerWrapper(settings, config, rediverse=rediverse))
         return (clone,)
 
 
@@ -408,12 +424,15 @@ class ModeExplorerProjectionGuidance:
         if config is None and not attached:
             return (model,)
         if config is not None:
+            if any(getattr(wrapper, "rediverse", None) is not None for wrapper in samplers):
+                raise ValueError("Use separate MODEL branches for projection guidance and ReDiverse.")
             if samplers and not attached:
                 raise ValueError("Use a separate MODEL branch for projection guidance.")
             if has_spectrum(model.model_options, model.wrappers):
                 raise ValueError("Apply ModeExplorer Projection Guidance before Spectrum.")
             ModeExplorer.verify_model(model, config.block)
-            _, sol = verify_patch_graph(model.model_options, Settings(feature="native"), model.wrappers)
+            model = normalize_spark_dispatch(model)
+            _, sol = verify_patch_graph(model.model_options, Settings(feature="native"), model.wrappers, model)
             if sol is not None:
                 raise ValueError("Apply ModeExplorer Projection Guidance before Sol-Krea2.")
         clone = model.clone()
