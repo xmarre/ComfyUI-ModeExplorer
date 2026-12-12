@@ -151,7 +151,7 @@ The adapter tensors are copied to the evaluation device once per sampler invocat
 
 ### Spectrum
 
-With the [Spectrum ModeExplorer overlay](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/pull/6), the pending ReDiverse evaluation is reported through ModeExplorer's `guidance_pending` contract. Spectrum therefore runs it as an actual evaluation, and the first native step after it starts a new forecast history (`ModeExplorer early-feature regime transition`). Adapted outputs never anchor a forecast of native steps, and a forecast can never consume the adapted evaluation; if an admitted intervention nevertheless runs no live forward, sampling stops with an error.
+With the [Spectrum v0.3.0](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/releases/tag/v0.3.0), the pending ReDiverse evaluation is reported through ModeExplorer's `guidance_pending` contract. Spectrum therefore runs it as an actual evaluation, and the first native step after it starts a new forecast history (`ModeExplorer early-feature regime transition`). Adapted outputs never anchor a forecast of native steps, and a forecast can never consume the adapted evaluation; if an admitted intervention nevertheless runs no live forward, sampling stops with an error.
 
 Without that contract, the pass runs all-actual through Spectrum's native control (`spectrum_all_actual` in the trace). The released Spectrum v0.2.2 refuses to forecast with any ModeExplorer patch, which is also correct but unaccelerated. Full Spectrum is rejected with ReDiverse.
 
@@ -291,7 +291,7 @@ These are starting points for evaluation, not established optima.
 | Ordinary Turbo | FT at strength 1.0 on an A/B against native ([FT workflow](../examples/rediverse_ft.json)), then the [A–D panel](../examples/rediverse_panel.json). |
 | Identity LoRA | Apply the identity LoRA upstream of ReDiverse. Start FT at strength 0.5–1.0 and judge identity separately from composition. Do not tune TF on identity panels before FT is qualified. |
 | Raw | Not applicable: the adapter targets Turbo's first step. Raw is the teacher and the diversity reference. |
-| Spectrum | Use guarded Spectrum with the ModeExplorer overlay and compare against the strength-0 route-matched sham. |
+| Spectrum | Use guarded Spectrum v0.3.0 or later and compare against the strength-0 route-matched sham. |
 | Scale-Locked planner | FT on the planner only ([production workflow](../examples/rediverse_scale_locked.json)). Calibrate TF at the planner latent size if used. |
 | Temporal FT (experimental) | Start from the [temporal workflow](../examples/rediverse_temporal.json) and the temporal panels. Keep the reference recipe (start 0, one slot, constant) as the default until panels over several prompts and seeds support a change. |
 | Research | [TF workflow](../examples/rediverse_tf.json) and the [probe workflow](../examples/rediverse_probe.json) (Raw, Turbo and Turbo with the adapter on blocks 22–27). |
