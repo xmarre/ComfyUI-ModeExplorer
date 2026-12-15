@@ -29,7 +29,8 @@ def test_scheduled_positive_native_guidance(model, caplog, monkeypatch, continua
     observed = []
 
     def spy(executor, run, frame, *args, **kwargs):
-        observed.append((frame.sigma, bool(run.shadows), run.condition_identity))
+        context = args[2][frame.offset:frame.offset + 1]
+        observed.append((frame.sigma, bool(run.shadows), context.detach().clone()))
         return original(executor, run, frame, *args, **kwargs)
 
     monkeypatch.setattr(runtime, "shadow_forward", spy)
@@ -48,8 +49,13 @@ def test_scheduled_positive_native_guidance(model, caplog, monkeypatch, continua
     assert trace["feature_reference_dit_calls"] == (3 if batch == 1 else 0)
     if batch == 1:
         assert [x[0] for x in observed] == [float(sigmas[i]) for i in (0, 1, 3)]
-        assert [x[1] for x in observed] == [False, True, False]
-        assert observed[0][2] == observed[1][2] != observed[2][2]
+        # Shadow latent state continues under the native schedule. The auxiliary
+        # feature forward must use the *current* positive embedding, not a cached
+        # embedding from the opening regime.
+        assert [x[1] for x in observed] == [False, True, True]
+        assert torch.equal(observed[0][2], observed[1][2])
+        assert torch.equal(observed[0][2], positive[0][0])
+        assert torch.equal(observed[2][2], positive[1][0])
     assert torch.equal(result, draw(guided, **kwargs))
 
 
@@ -105,3 +111,73 @@ def test_scheduled_conditioning_native_initialization(model, caplog):
     assert torch.isfinite(result).all()
     assert trace["initialization_dit_calls"] >= 4
     assert "unsupported_conditioning" not in trace["reasons"]
+
+
+@pytest.mark.parametrize("noise_insert", ["noise on beginning steps", "noise on ending steps"])
+def test_scale_locked_seed_variance(model, caplog, monkeypatch, noise_insert):
+    """Exercise the actual semantic variance, ASAG/token nodes and SLRD sampler."""
+    import asyncio
+    import os
+    from pathlib import Path
+    import sys
+
+    import nodes
+
+    root = os.environ.get("MODEEXPLORER_SEED_VARIANCE")
+    if not root:
+        pytest.skip("Scale-Locked seed variance overlay is optional")
+    assert asyncio.run(nodes.load_custom_node(root))
+    classes = nodes.NODE_CLASS_MAPPINGS
+    variance = classes["Krea2SemanticSeedVariance"]()
+    package_name = type(variance).__module__.rsplit(".", 1)[0]
+    package = sys.modules[package_name]
+    monkeypatch.syspath_prepend(str(Path(root) / "tests"))
+    from smoke_krea2_semantic import FakeKrea2Clip, _token_defaults
+
+    inner = model.get_model_object("diffusion_model")
+    clip = FakeKrea2Clip(torch, inner.txtlayers * inner.txtdim)
+    clip.package = package_name
+    encode = classes["Krea2SemanticTextEncode"]()
+    cond, reference, _ = encode.encode(clip, "photo of a red car in soft light", "subject: red car",
+                                       True, True, "all", "remove", "", counterfactual_groups="subject")
+    positive, _, matched = variance.apply(
+        cond, randomize_percent=50, auto_strength_factor=1, strength=20,
+        noise_insert=noise_insert, steps_switchover_percent=25, seed=123,
+        mask_starts_at="beginning", mask_percent=0, log_to_console=False,
+        matched_counterfactual=reference,
+    )
+    asag = classes["Krea2ASAGSettings"]()
+    defaults = {k: v[1]["default"] for k, v in asag.INPUT_TYPES()["required"].items()}
+    settings = asag.build(**dict(defaults, preset="advanced", strength=1.0,
+                            reference_mode="provided_conditioning", execution="partitioned",
+                            stage_scope="all"), reference_conditioning=matched)[0]
+    token = classes["Krea2TokenGuidance"]()
+    guidance = token.apply(positive, **dict(_token_defaults(package), gain=2.,
+                               mode="selective_log_odds", execution="partitioned",
+                               stage_scope="all"), asag=settings)[0]
+    negative = [[torch.zeros_like(cond[0][0]), {}]]
+    guided, = ModeExplorer().apply(model, mode="Early Structural (B1)", strength=.1,
+                                   min_sigma=.5, diagnostics=True)
+    node = classes["Krea2TurboFlowAlignedRegenerate"]()
+
+    def sample(patched):
+        with torch.inference_mode():
+            return node.sample(
+                patched, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)},
+                42, .01, 0., 0., steps=6, sampler_name="euler",
+                regeneration_mode="trajectory_auto", stage_planning="auto_two_passes",
+                composition_lock_sigma=.4, latent_upscale_method="interpolate", asag=guidance,
+            )
+
+    caplog.set_level(logging.INFO, logger="ModeExplorer")
+    base_output, base_planner, _ = sample(model)
+    output, planner, _ = sample(guided)
+    trace, = traces(caplog)
+    assert trace["stage"] == "planner" and trace["completed"]
+    assert trace["feature_reference_dit_calls"] > 0 and trace["feature_attempts"] > 0, trace
+    assert "unsupported_conditioning" not in trace["reasons"]
+    assert any(p.get("edit_applied") and any(v > 0 for v in p["applied_pooled_shift_rms"])
+               for p in trace["points"])
+    assert torch.isfinite(output["samples"]).all()
+    assert output["samples"].shape == base_output["samples"].shape
+    assert not torch.equal(planner["samples"], base_planner["samples"])

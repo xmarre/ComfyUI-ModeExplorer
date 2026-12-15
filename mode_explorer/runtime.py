@@ -232,12 +232,6 @@ class Run:
     rediverse: object = None
     nag: object = None
     scheduled_positive: tuple | None = None
-    condition_identity: object = None
-
-    def enter_condition(self, identity):
-        if identity != self.condition_identity:
-            self.shadows.clear()
-            self.condition_identity = identity
 
 
 @dataclass
@@ -871,9 +865,7 @@ def shadow_forward(executor, run, frame, x, timestep, context, mask, refs, optio
     if rolling and state.latent is not None:
         shadow = state.latent + (frame.sigma - state.sigma) * state.velocity
     else:
-        # A scheduled reference restarts at the first actual sigma in its
-        # own conditioning regime, not at the original full-noise sigma.
-        initial_sigma = run.start if rolling and run.scheduled_positive is None else frame.sigma
+        initial_sigma = run.start if rolling else frame.sigma
         shadow = initial_sigma * state.noise
         if state.clean is not None:
             shadow = shadow + (1 - frame.sigma / state.first_sigma) * state.clean
@@ -1010,7 +1002,6 @@ def _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, opt
         return forward(arguments)
     sigmas = options.get("sigmas")
     if sigmas is None or sigmas.shape != (run.batch,):
-        run.enter_condition(None)
         run.reasons.add("unverified_sigma_dispatch")
         return forward(arguments)
     # All native solver rows share the same scalar. Verify custom schedules
@@ -1021,7 +1012,6 @@ def _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, opt
         extrema = torch.stack((sigmas.amin(), sigmas.amax()))
         low, high = extrema.detach().cpu().tolist() if run.scheduled_positive is not None else as_list(extrema)
     if not math.isfinite(low) or high != low:
-        run.enter_condition(None)
         run.reasons.add("nonuniform_sigma")
         return forward(arguments)
     if run.scheduled_positive is not None:
@@ -1030,16 +1020,17 @@ def _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, opt
             # At the shared endpoint both positive conditions are active. They
             # can arrive together or in separate forwards: neither may spend a
             # proposal or reference slot, even if its own batch looks ordinary.
-            run.enter_condition(None)
             run.reasons.add("ambiguous_scheduled_conditioning")
             return forward(arguments)
         uuids = options.get("uuids") or ()
         if (not verified_dispatch or len(uuids) != len(branches)
                 or uuids[branches.index(0)] != identity):
-            run.enter_condition(None)
             run.reasons.add("unverified_scheduled_condition_dispatch")
             return forward(arguments)
-        run.enter_condition(identity)
+        # Shadow state is a latent trajectory, not a cached conditioning feature.
+        # It follows the same schedule as the live latent. Preserve that trajectory
+        # across the switch; prepare() always recomputes reference features using
+        # this actual forward's context and UUID.
     active = may_steer and sigma_eligible(low, run.settings.min_sigma)
     if not (active or trace or observe or response_active):
         return forward(arguments)

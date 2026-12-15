@@ -17,6 +17,10 @@ The core Model Attention Backend can select PyTorch or Comfy Kitchen upstream. A
 
 The production ModeExplorer feature sampler and ReDiverse-FT can run with Scale-Locked Krea 2 NAG ([Scale-Locked v1.4.0](https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/releases/tag/v1.4.0), [Spectrum v0.3.0](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/releases/tag/v0.3.0) for forecasting). NAG combines the two attention contexts before ModeExplorer's image-only feature edit. Auxiliary references retain NAG with isolated counters. ReDiverse-FT retains its scheduled native linear hooks on both contexts. A downstream core Model Attention Backend selector overrides the KJ loader's Sage setting, including Auto; Comfy Kitchen INT8 is then used for both NAG contexts. Research response capture, mechanistic/trajectory exports, ReDiverse-TF and projection guidance are not qualified with NAG. CUDA backend behavior and real-checkpoint image quality require separate validation.
 
+### Scheduled positive conditioning
+
+Production feature guidance and initialization support a pair of full-canvas positive conditioning entries with complementary native sigma intervals, including Krea 2 Semantic Seed Variance (Scale-Locked). The native guider owns the interval switch; each guided forward must have exactly one active positive entry and a matching native conditioning UUID. At the shared endpoint both entries are active, so ModeExplorer leaves that evaluation unmodified and does not spend a reference or proposal slot. Sequential reference latent trajectories retain their normal continuation, and reference features are recomputed from the live conditioning at every eligible actual evaluation. Initialization requires a unique active entry at its opening evaluation. Regional, masked, weighted, hooked, partial or multiply overlapping conditions, scheduled negatives, response/trajectory research paths and ReDiverse-TF retain their existing restrictions. Scale-Locked high-resolution stages remain native.
+
 ## Mode dropdown
 
 | Mode | Zero-based native single-stream block | Applied feature proposals |
