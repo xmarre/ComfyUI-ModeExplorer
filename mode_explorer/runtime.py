@@ -60,6 +60,50 @@ CONDITION_FLAGS = frozenset({
     "area", "mask", "control", "hooks", "gligen", "start_percent", "end_percent",
     "timestep_start", "timestep_end", "default",
 })
+_CONDITION_TIMING_FLAGS = frozenset({"start_percent", "end_percent", "timestep_start", "timestep_end"})
+
+
+def scheduled_positive_conditions(conds):
+    """Recognize two complementary full-canvas positive intervals after ComfyUI processing.
+
+    The native guider owns interval selection. No external provenance tag authorizes
+    guidance. Reject partial coverage, overlaps other than the shared endpoint,
+    weighted/regional conditions, CLIP hook schedules and scheduled negative rows.
+    """
+    positive = conds.get("positive") or ()
+    if len(positive) != 2 or any(
+        len(group) != 1 or CONDITION_FLAGS.intersection(group[0])
+        for key, group in conds.items() if key != "positive" and group is not None
+    ):
+        return None
+    intervals = []
+    for entry in positive:
+        if ((CONDITION_FLAGS - _CONDITION_TIMING_FLAGS).intersection(entry)
+                or "clip_start_percent" in entry or "clip_end_percent" in entry
+                or entry.get("strength", 1.0) != 1.0
+                or entry.get("uuid") is None):
+            return None
+        start, end = entry.get("timestep_start"), entry.get("timestep_end")
+        # Native Krea 2's Flux schedule emits Python scalar sigma bounds.
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not math.isfinite(start) or not math.isfinite(end) or start <= end):
+            return None
+        intervals.append((entry["uuid"], start, end))
+    upper, lower = sorted(intervals, key=lambda interval: interval[1], reverse=True)
+    if (upper[0] == lower[0] or upper[1] < 1.0 or lower[2] != 0.0
+            or upper[2] != lower[1] or not 0.0 < upper[2] < 1.0):
+        return None
+    return upper, lower
+
+
+def scheduled_condition_identity(intervals, sigma, dtype):
+    """Match ComfyUI's inclusive bounds, including scalar-to-tensor dtype rounding."""
+    active = []
+    for identity, start, end in intervals:
+        start, end = torch.tensor([start, end], dtype=dtype, device="cpu").tolist()
+        if end <= sigma <= start:
+            active.append(identity)
+    return active[0] if len(active) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -187,6 +231,13 @@ class Run:
     trajectory: object = None
     rediverse: object = None
     nag: object = None
+    scheduled_positive: tuple | None = None
+    condition_identity: object = None
+
+    def enter_condition(self, identity):
+        if identity != self.condition_identity:
+            self.shadows.clear()
+            self.condition_identity = identity
 
 
 @dataclass
@@ -820,7 +871,9 @@ def shadow_forward(executor, run, frame, x, timestep, context, mask, refs, optio
     if rolling and state.latent is not None:
         shadow = state.latent + (frame.sigma - state.sigma) * state.velocity
     else:
-        initial_sigma = run.start if rolling else frame.sigma
+        # A scheduled reference restarts at the first actual sigma in its
+        # own conditioning regime, not at the original full-noise sigma.
+        initial_sigma = run.start if rolling and run.scheduled_positive is None else frame.sigma
         shadow = initial_sigma * state.noise
         if state.clean is not None:
             shadow = shadow + (1 - frame.sigma / state.first_sigma) * state.clean
@@ -945,7 +998,9 @@ def _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, opt
         if not branches:
             run.reasons.add("missing_condition_dispatch")
         return forward(arguments)
-    if branches.count(0) != 1 or x.shape[0] != run.batch * len(branches) or tuple(x.shape[1:]) != run.shape[1:]:
+    verified_dispatch = (branches.count(0) == 1 and x.shape[0] == run.batch * len(branches)
+                         and tuple(x.shape[1:]) == run.shape[1:])
+    if not verified_dispatch and run.scheduled_positive is None:
         run.reasons.add("unverified_condition_dispatch")
         return forward(arguments)
     trace = run.settings.diagnostics and len(run.points) < MAX_POINTS
@@ -955,17 +1010,36 @@ def _diffusion(executor, x, timesteps, context, attention_mask, ref_latents, opt
         return forward(arguments)
     sigmas = options.get("sigmas")
     if sigmas is None or sigmas.shape != (run.batch,):
+        run.enter_condition(None)
         run.reasons.add("unverified_sigma_dispatch")
         return forward(arguments)
     # All native solver rows share the same scalar. Verify custom schedules
     # defensively so guidance never couples distinct timesteps.
     if run.batch == 1:
-        low = high = float(sigmas[0].float())
+        low = high = float(sigmas[0] if run.scheduled_positive is not None else sigmas[0].float())
     else:
-        low, high = as_list(torch.stack((sigmas.amin(), sigmas.amax())))
+        extrema = torch.stack((sigmas.amin(), sigmas.amax()))
+        low, high = extrema.detach().cpu().tolist() if run.scheduled_positive is not None else as_list(extrema)
     if not math.isfinite(low) or high != low:
+        run.enter_condition(None)
         run.reasons.add("nonuniform_sigma")
         return forward(arguments)
+    if run.scheduled_positive is not None:
+        identity = scheduled_condition_identity(run.scheduled_positive, low, sigmas.dtype)
+        if identity is None:
+            # At the shared endpoint both positive conditions are active. They
+            # can arrive together or in separate forwards: neither may spend a
+            # proposal or reference slot, even if its own batch looks ordinary.
+            run.enter_condition(None)
+            run.reasons.add("ambiguous_scheduled_conditioning")
+            return forward(arguments)
+        uuids = options.get("uuids") or ()
+        if (not verified_dispatch or len(uuids) != len(branches)
+                or uuids[branches.index(0)] != identity):
+            run.enter_condition(None)
+            run.reasons.add("unverified_scheduled_condition_dispatch")
+            return forward(arguments)
+        run.enter_condition(identity)
     active = may_steer and sigma_eligible(low, run.settings.min_sigma)
     if not (active or trace or observe or response_active):
         return forward(arguments)
@@ -1213,6 +1287,7 @@ class SamplerWrapper:
                 rediverse = start_run(self.rediverse, seed, batch, positive[0].get("cross_attn"), sigmas)
         active = settings.strength > 0 and (settings.feature != "native" or settings.initialization)
         reasons = set()
+        scheduled_positive = None
         if active or self.response is not None:
             if spatial_image(noise) is None or not 1 <= batch <= MAX_BATCH:
                 reasons.add("unsupported_latent_shape")
@@ -1231,7 +1306,13 @@ class SamplerWrapper:
                 len(group) != 1 or CONDITION_FLAGS.intersection(group[0])
                 for group in conds.values() if group is not None
             ):
-                reasons.add("unsupported_conditioning")
+                # Production feature guidance can use native timed positive
+                # dispatch. Research capture and response retain their stricter
+                # single-conditioning contract.
+                if self.response is None and not settings.trajectory_label:
+                    scheduled_positive = scheduled_positive_conditions(conds)
+                if scheduled_positive is None:
+                    reasons.add("unsupported_conditioning")
         if reasons:
             LOGGER.info("ModeExplorer skipped %s (seed=%s)", ", ".join(sorted(reasons)), seed)
         operation = settings.operation
@@ -1273,7 +1354,8 @@ class SamplerWrapper:
             raise RuntimeError("ModeExplorer requires a finite positive flow noise scale.")
         run = Run(settings, int(seed or 0), start, scale, batch, tuple(noise.shape), feature_active,
                   spectrum=spectrum, sol=sol, reasons=reasons, stage=model_options.get(STAGE, "standalone"),
-                  rediverse=rediverse, nag=verified_nag(model_options))
+                  rediverse=rediverse, nag=verified_nag(model_options),
+                  scheduled_positive=scheduled_positive)
         if rediverse is not None and spectrum is not None and spectrum[3] is None:
             # Without the deferred-probe contract Spectrum cannot be told that the
             # opening evaluations use another operator. Keep this pass all-actual.
@@ -1356,6 +1438,9 @@ class SamplerWrapper:
                     evaluation_sigma = native_solvers.offset_first_sigma_for_snr(sigmas, sampling)[0]
                 if solver is native_solvers.sample_euler and executor.class_obj.extra_options.get("s_churn", 0):
                     run.reasons.add("initialization_euler_churn")
+                elif scheduled_positive is not None and scheduled_condition_identity(
+                        scheduled_positive, float(evaluation_sigma), evaluation_sigma.dtype) is None:
+                    run.reasons.add("initialization_ambiguous_scheduled_conditioning")
                 else:
                     initial = optimize_noise(model_wrap, sigmas, options, noise, latent_image, run, evaluation_sigma)
             with force_native:
