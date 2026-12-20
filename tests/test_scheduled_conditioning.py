@@ -1,11 +1,14 @@
 """Native timed positive conditioning: preserve dispatch and reference ownership."""
 
 import logging
+import math
 
 import pytest
 import torch
 
 from test_comfy_integration import conditions, draw, model, traces
+import comfy.model_base
+import comfy.samplers
 from mode_explorer import runtime
 from mode_explorer.nodes import ModeExplorer
 
@@ -59,16 +62,27 @@ def test_scheduled_positive_native_guidance(model, caplog, monkeypatch, continua
     assert torch.equal(result, draw(guided, **kwargs))
 
 
-def test_scheduled_conditioning_uses_native_inclusive_dtype_bounds():
-    split = .876543219
-    intervals = (("early", 1., split), ("late", split, 0.))
-    for dtype in (torch.float32, torch.float64, torch.float16):
-        sigma = torch.tensor(split, dtype=dtype)
-        above = torch.nextafter(sigma, torch.tensor(1., dtype=dtype))
-        below = torch.nextafter(sigma, torch.tensor(0., dtype=dtype))
-        assert runtime.scheduled_condition_identity(intervals, float(sigma), dtype) is None
-        assert runtime.scheduled_condition_identity(intervals, float(above), dtype) == "early"
-        assert runtime.scheduled_condition_identity(intervals, float(below), dtype) == "late"
+def native_identity(intervals, sigma):
+    x = torch.zeros(1, 16, 1, 2, 2)
+    active = [identity for identity, start, end in intervals if comfy.samplers.get_area_and_mult(
+        {"model_conds": {}, "uuid": identity, "timestep_start": start, "timestep_end": end}, x, sigma) is not None]
+    return active[0] if len(active) == 1 else None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
+def test_scheduled_conditioning_matches_native_bounds(model, dtype):
+    sampling = model.get_model_object("model_sampling")
+    bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[torch.empty((), dtype=dtype).element_size()]
+    for percent in (.01, .2, .25, .5, .876543219, .99):
+        split = sampling.percent_to_sigma(percent)
+        intervals = (("early", sampling.percent_to_sigma(0.), split), ("late", split, sampling.percent_to_sigma(1.)))
+        bound = torch.tensor([split], dtype=dtype).view(bits)
+        neighbours = (bound + torch.arange(-3, 4, dtype=bits)).view(dtype)
+        for sigma in (*neighbours.split(1), *torch.tensor([[1.], [0.], [.5]], dtype=dtype)):
+            native = native_identity(intervals, sigma)
+            assert runtime.scheduled_condition_identity(intervals, float(sigma[0]), dtype) == native, (
+                percent, float(sigma[0]))
+        assert native_identity(intervals, neighbours[3:4]) is None
 
 
 @pytest.mark.parametrize("defect", ["gap", "overlap", "regional", "negative", "duplicate_id",
@@ -181,3 +195,85 @@ def test_scale_locked_seed_variance(model, caplog, monkeypatch, noise_insert):
     assert torch.isfinite(output["samples"]).all()
     assert output["samples"].shape == base_output["samples"].shape
     assert not torch.equal(planner["samples"], base_planner["samples"])
+
+
+def dispatch_log(monkeypatch):
+    """Record each actual positive forward with the UUIDs native selected for it."""
+    log = []
+    original = runtime._diffusion
+
+    def spy(executor, x, timesteps, context, mask, refs, options, run, **kwargs):
+        if run is None or run.phase != "sample":
+            return original(executor, x, timesteps, context, mask, refs, options, run, **kwargs)
+        branches = list(options.get("cond_or_uncond", ()))
+        before = run.reference_calls
+        result = original(executor, x, timesteps, context, mask, refs, options, run, **kwargs)
+        if 0 in branches:
+            sigma = options["sigmas"]
+            log.append((float(sigma[0]), [u for b, u in zip(branches, options["uuids"]) if b == 0],
+                        runtime.scheduled_condition_identity(run.scheduled_positive, float(sigma[0]), sigma.dtype),
+                        run.reference_calls - before))
+        return result
+
+    monkeypatch.setattr(runtime, "_diffusion", spy)
+    return log
+
+
+@pytest.mark.parametrize("sampler", ["euler", "heun", "dpmpp_2m", "dpmpp_2s_ancestral"])
+def test_scheduled_identity_follows_native_dispatch_across_solvers(model, caplog, monkeypatch, sampler):
+    positive, sigmas = timed_positive(model)
+    guided, = ModeExplorer().apply(model, adaptive=False, diagnostics=True, strength=.1,
+                                   min_sigma=.5, reference_budget=4)
+    log = dispatch_log(monkeypatch)
+    caplog.set_level(logging.INFO, logger="ModeExplorer")
+    result = draw(guided, sigmas=sigmas, positive=positive, cfg=2., split_cfg=True, sampler=sampler)
+    trace = traces(caplog)[-1]
+    assert torch.isfinite(result).all() and trace["completed"] and trace["feature_attempts"] > 0
+    endpoint = [entry for entry in log if len(entry[1]) == 2]
+    assert endpoint and all(identity is None and spent == 0 for _, _, identity, spent in endpoint)
+    assert all(uuids == [identity] for _, uuids, identity, _ in log if len(uuids) == 1)
+
+
+def test_scheduled_endpoint_split_across_native_forwards(model, caplog, monkeypatch):
+    positive, sigmas = timed_positive(model)
+    guided, = ModeExplorer().apply(model, adaptive=False, diagnostics=True, strength=.1,
+                                   min_sigma=.5, reference_budget=4)
+    caplog.set_level(logging.INFO, logger="ModeExplorer")
+    kwargs = dict(sigmas=sigmas, positive=positive, cfg=2., split_cfg=True)
+    batched_result = draw(guided, **kwargs)
+    batched = traces(caplog)[-1]
+    # Without memory for a combined batch, native runs each active positive alone.
+    # Each forward then looks like an ordinary single-positive dispatch.
+    monkeypatch.setattr(comfy.model_base.BaseModel, "memory_required", lambda self, *args, **kwargs: math.inf)
+    log = dispatch_log(monkeypatch)
+    result = draw(guided, **kwargs)
+    split = traces(caplog)[-1]
+    endpoint = [entry for entry in log if entry[2] is None]
+    assert len(endpoint) == 2 and len({uuids[0] for _, uuids, _, _ in endpoint}) == 2
+    assert all(len(uuids) == 1 and spent == 0 for _, uuids, _, spent in endpoint)
+    assert "ambiguous_scheduled_conditioning" in split["reasons"]
+    for key in ("feature_attempts", "feature_reference_dit_calls"):
+        assert split[key] == batched[key]
+    assert torch.isfinite(result).all() and torch.allclose(result, batched_result, atol=1e-5)
+
+
+def test_scheduled_reference_interruption_recovers(model, monkeypatch):
+    positive, sigmas = timed_positive(model)
+    guided, = ModeExplorer().apply(model, adaptive=False, strength=.1, min_sigma=.5, reference_budget=4)
+    kwargs = dict(sigmas=sigmas, positive=positive, cfg=2., split_cfg=True)
+    expected = draw(guided, **kwargs)
+    original = runtime.shadow_forward
+    sigmas_seen = []
+
+    def interrupted(executor, run, frame, *args, **kwargs):
+        sigmas_seen.append(frame.sigma)
+        if frame.sigma < float(sigmas[2]):
+            raise comfy.model_management.InterruptProcessingException()
+        return original(executor, run, frame, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "shadow_forward", interrupted)
+    with pytest.raises(comfy.model_management.InterruptProcessingException):
+        draw(guided, **kwargs)
+    assert sigmas_seen[-1] == float(sigmas[3])
+    monkeypatch.setattr(runtime, "shadow_forward", original)
+    assert torch.equal(draw(guided, **kwargs), expected)
