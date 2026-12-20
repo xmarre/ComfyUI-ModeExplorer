@@ -58,9 +58,12 @@ def schedule():
 
 @torch.inference_mode()
 def draw(model, seed=55, *, batch=1, cfg=1.0, sigmas=None, mixed=False, reference=False, stage=None,
-         zero_noise=False, latent=None, mask=None, guider_basic=False, split_cfg=False, sampler="euler"):
+         zero_noise=False, latent=None, mask=None, guider_basic=False, split_cfg=False, sampler="euler",
+         positive=None):
     x = torch.zeros(batch, 16, 1, 7, 11) if latent is None else latent
     p, n = conditions(batch, mixed=mixed, reference=reference, split_cfg=split_cfg)
+    if positive is not None:
+        p = positive
     guider = Guider_Basic(model) if guider_basic else comfy.samplers.CFGGuider(model)
     if guider_basic:
         guider.set_conds(p)

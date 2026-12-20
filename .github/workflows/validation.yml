@@ -74,6 +74,17 @@ jobs:
           MODEEXPLORER_SCALE_LOCKED: "${{ github.workspace }}/.scale-locked"
           MODEEXPLORER_KJNODES: "${{ github.workspace }}/.kjnodes"
         run: python -m pytest -q tests
+      - name: Check out Scale-Locked semantic seed variance overlay
+        uses: actions/checkout@v6
+        with:
+          repository: xmarre/ComfyUI-ScaleLockedResidualDiffusion
+          ref: 70511f69cda371d5ddb6ae6fbdf09c5a76eb2d47
+          path: .scale-locked-seed-variance
+      - name: Validate semantic seed variance with native ASAG and ModeExplorer
+        env:
+          PYTHONPATH: "${{ github.workspace }}/.comfyui:${{ github.workspace }}"
+          MODEEXPLORER_SEED_VARIANCE: "${{ github.workspace }}/.scale-locked-seed-variance"
+        run: python -m pytest -q tests/test_scheduled_conditioning.py -k scale_locked_seed_variance
   github-release:
     needs: [cpu, spectrum-native]
     if: github.repository == 'xmarre/ComfyUI-ModeExplorer' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
